@@ -54,7 +54,9 @@ from img_desc import (
     mark_participant_finished,
     maybe_expand_prolific_when_cohort_complete,
     maybe_expand_prolific_for_participant,
+    _participant_active_assignment,
     _recent_root_subsessions,
+    _root_subsession,
     reset_this_app_for_participant,
     safe_int,
     set_background_loop,
@@ -694,6 +696,75 @@ async def _capture_prolific_cookie_for_participant(participant_code: str, payloa
             return False
 
 
+def _is_real_prolific_id(prolific_id: str) -> bool:
+    # A preview of the study on Prolific sends the placeholder itself
+    # ("{{%PROLIFIC_PID%}}"); such visits must not share one participant.
+    prolific_id = _clean_cookie_value(prolific_id)
+    return bool(prolific_id) and "{" not in prolific_id and "%" not in prolific_id
+
+
+def _returning_participant_start_url(join_code: str, payload: dict) -> str:
+    """Start URL of the entry this Prolific ID already has in the session, or "".
+
+    Prolific sends PROLIFIC_PID but no participant_label, so oTree's session-wide
+    link would give a worker who opens the study again (another browser, a new
+    tab after a crash) a new participant. That new participant then finds the
+    cohort full, held by the worker's own first entry, and is stopped at the
+    CohortEntryGate. Sending them back to their first entry lets them continue.
+    If one ID has several entries, the one holding a cohort place wins, then the
+    one furthest along.
+    """
+    prolific_id = _clean_cookie_value(payload.get("prolific_id"))
+    study_id = _clean_cookie_value(payload.get("study_id"))
+    session = Session.objects_filter(_anonymous_code=join_code).first()
+    if not session:
+        return ""
+
+    matches = []
+    for participant in session.get_participants():
+        if not participant.visited:
+            continue
+        if get_participant_prolific_id(participant) != prolific_id:
+            continue
+        known_study = _clean_cookie_value(participant.vars.get("study_id"))
+        if study_id and known_study and known_study != study_id:
+            continue
+        matches.append(participant)
+    if not matches:
+        return ""
+
+    root = _root_subsession(session)
+
+    def rank(participant):
+        holds_place = bool(root and _participant_active_assignment(root, participant.code))
+        return (holds_place, int(participant._index_in_pages or 0), -int(participant.id_in_session or 0))
+
+    best = max(matches, key=rank)
+    logger.info(
+        "Returning Prolific participant: session=%s prolific_id=%s -> participant=%s (%d entr%s)",
+        session.code,
+        prolific_id,
+        best.code,
+        len(matches),
+        "y" if len(matches) == 1 else "ies",
+    )
+    return best._start_url()
+
+
+async def _returning_participant_redirect(join_code: str, payload: dict):
+    """Best effort: on any error the join goes ahead as before."""
+    async with _otree_request_lock:
+        db.new_session()
+        try:
+            start_url = _returning_participant_start_url(join_code, payload)
+        except Exception:
+            logger.exception("Returning participant lookup failed join_code=%s", join_code)
+            start_url = ""
+        finally:
+            db.rollback()
+    return RedirectResponse(start_url, status_code=302) if start_url else None
+
+
 class ProlificCaptureCookieMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         # Tell img_desc which event loop to use for the Prolific place increase,
@@ -719,6 +790,11 @@ class ProlificCaptureCookieMiddleware(BaseHTTPMiddleware):
                 "We could not safely admit you to the experiment because the incoming participant identifiers were inconsistent. Please return the study and contact the researcher.",
                 status_code=400,
             )
+
+        if join_session_code and _is_real_prolific_id(request_payload.get("prolific_id")):
+            returning = await _returning_participant_redirect(join_session_code, request_payload)
+            if returning is not None:
+                return returning
 
         if request_payload.get("prolific_id") and join_session_code:
             _sync_start_prolific_intake_pending(join_session_code, request_payload)
